@@ -1,0 +1,215 @@
+name: A1 Max Pure GKI Build (android14-6.1.118)
+
+# Pure GKI KMI build workflow for android14-6.1 (6.1.118-android14-3-o)
+# Target: SM8650 / pineapple pure GKI baseline (no OPlus Fengchi scx, no op8e/hmbird).
+# Pins: SukiSU-Nova 35204 (0635e35c...) + SUSFS v2.4.0 (a660a45b...) + KPM (79f1460...).
+
+permissions:
+  contents: read
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      sub_level:
+        description: 'GKI 6.1 sub-level (default: 118 for 6.1.118-android14-3-o)'
+        required: true
+        type: string
+        default: '118'
+      os_patch_level:
+        description: 'OS patch level matching android14-6.1 tag'
+        required: true
+        type: string
+        default: '2025-01'
+      kernel_tag:
+        description: 'Exact kernel/common tag or commit SHA'
+        required: true
+        type: string
+        default: 'android14-6.1-2025-01_r29'
+      kernelsu_commit:
+        description: 'SukiSU-Nova commit SHA (35204)'
+        required: true
+        type: string
+        default: '0635e35c6e6348f3be3502b1cadc56dfa9684ba5'
+      ksu_version_code:
+        description: 'SukiSU-Nova manager-matched version code'
+        required: true
+        type: string
+        default: '35204'
+      susfs_commit:
+        description: 'SUSFS v2.4.0 pin for gki-android14-6.1'
+        required: true
+        type: string
+        default: 'gki-android14-6.1=a660a45bb3c41394d62a91b505e003f0ee6c59f5'
+      use_kpm:
+        description: 'Enable KPM (uses pinned kpimg-79f1460)'
+        required: true
+        type: boolean
+        default: true
+      use_zram:
+        description: 'Enable built-in ZRAM LZ4KD (false preserves vendor zram.ko)'
+        required: true
+        type: boolean
+        default: false
+      use_mglru:
+        description: 'Enable MGLRU'
+        required: true
+        type: boolean
+        default: true
+      use_psi:
+        description: 'Enable PSI'
+        required: true
+        type: boolean
+        default: true
+      use_ntsync:
+        description: 'Enable NTSync'
+        required: true
+        type: boolean
+        default: false
+      bbr_version:
+        description: 'TCP BBR congestion control (none = pure GKI default)'
+        required: true
+        type: choice
+        options:
+          - none
+          - bbr1
+          - bbr3
+        default: none
+
+env:
+  PYTHON_VERSION: '3.10'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Maximize build space
+        uses: AdityaGarg8/remove-unwanted-software@v5.1
+        continue-on-error: true
+        with:
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+          remove-large-packages: 'true'
+          remove-swapfile: 'true'
+          verbose: 'true'
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache python3 git curl wget zip unzip xz-utils openssl pixz build-essential zlib1g-dev bc bison flex libssl-dev libelf-dev rsync jq
+          python3 -m pip install --no-cache-dir PyYAML
+
+      - name: Setup AVB signing key
+        env:
+          BOOT_SIGN_KEY: ${{ secrets.BOOT_SIGN_KEY }}
+        run: |
+          if [ -z "$BOOT_SIGN_KEY" ]; then
+            echo "::notice::No BOOT_SIGN_KEY secret configured; builder will generate an ephemeral signing key."
+            exit 0
+          fi
+          mkdir -p toolchain/linux-x86/bin
+          printf '%s\n' "$BOOT_SIGN_KEY" > toolchain/linux-x86/bin/testkey.pem
+          echo "BOOT_SIGN_KEY_PATH=$GITHUB_WORKSPACE/toolchain/linux-x86/bin/testkey.pem" >> "$GITHUB_ENV"
+
+      - name: Configure ccache
+        run: |
+          mkdir -p "$HOME/.cache/bazel" "$HOME/.ccache"
+          ccache --version
+          ccache --max-size=2G
+          ccache --set-config=compression=true
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+
+      - name: Build pure GKI android14-6.1 kernel
+        env:
+          SUB_LEVEL: ${{ inputs.sub_level }}
+          OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+          KERNEL_TAG: ${{ inputs.kernel_tag }}
+          KSU_COMMIT: ${{ inputs.kernelsu_commit }}
+          KSU_VERSION_CODE: ${{ inputs.ksu_version_code }}
+          SUSFS_COMMIT: ${{ inputs.susfs_commit }}
+          USE_KPM: ${{ inputs.use_kpm }}
+          USE_ZRAM: ${{ inputs.use_zram }}
+          USE_MGLRU: ${{ inputs.use_mglru }}
+          USE_PSI: ${{ inputs.use_psi }}
+          USE_NTSYNC: ${{ inputs.use_ntsync }}
+          BBR_VERSION: ${{ inputs.bbr_version }}
+        run: |
+          set -euo pipefail
+          cd .github/workflows/scripts
+
+          ARGS=(
+            --android android14
+            --kernel 6.1
+            --sub-level "$SUB_LEVEL"
+            --os-patch "$OS_PATCH_LEVEL"
+            --kernel-tag "$KERNEL_TAG"
+            --ksu-commit "$KSU_COMMIT"
+            --ksu-version-code "$KSU_VERSION_CODE"
+            --susfs-commit "$SUSFS_COMMIT"
+            --bbr-version "$BBR_VERSION"
+            --lto-mode thin
+            --allow-bazel
+            --no-hide-stuff
+            --no-release
+          )
+
+          [ "$USE_ZRAM" = "true" ] && ARGS+=(--zram)
+          [ "$USE_KPM" = "false" ] && ARGS+=(--no-kpm)
+          [ "$USE_MGLRU" = "false" ] && ARGS+=(--no-mglru)
+          [ "$USE_PSI" = "false" ] && ARGS+=(--no-psi)
+          [ "$USE_NTSYNC" = "false" ] && ARGS+=(--no-ntsync)
+
+          echo "Pure GKI build args: ${ARGS[*]}"
+          python3 build.py "${ARGS[@]}"
+
+      - name: Prepare artifacts
+        if: always()
+        run: |
+          mkdir -p artifacts
+          if [ -d /tmp/gki-build ]; then
+            find /tmp/gki-build -name "*AnyKernel3*.zip" -type f -exec cp {} artifacts/ \;
+            find /tmp/gki-build -name "*-boot.img" -type f -exec cp {} artifacts/ \;
+            find /tmp/gki-build -maxdepth 2 \( -name "PATCH_STATUS.json" -o -name "BUILD_REPORT.txt" \) -type f -exec cp {} artifacts/ \;
+          fi
+          if [ -n "$(ls -A artifacts/ 2>/dev/null || true)" ]; then
+            (cd artifacts && sha256sum *) > SHA256SUMS.txt
+            cp SHA256SUMS.txt artifacts/SHA256SUMS.txt
+            ls -la artifacts/
+          else
+            echo "::warning::No build artifacts found in /tmp/gki-build"
+          fi
+
+      - name: Patch status summary
+        if: always()
+        env:
+          SUB_LEVEL: ${{ inputs.sub_level }}
+        run: |
+          mkdir -p build-results
+          PATCH_STATUS_SRC=$(find /tmp/gki-build -maxdepth 2 -name "PATCH_STATUS.json" 2>/dev/null | head -n1 || true)
+          if [ -n "$PATCH_STATUS_SRC" ]; then
+            cp "$PATCH_STATUS_SRC" "build-results/android14-6.1-${SUB_LEVEL}.patches.json"
+            cd .github/workflows/scripts
+            python3 patch_summary.py ../../../build-results "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No PATCH_STATUS.json produced" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: a1-max-pure-gki-android14-6.1-${{ inputs.sub_level }}
+          path: artifacts/*
+          if-no-files-found: warn
+          retention-days: 14
