@@ -2744,15 +2744,57 @@ CONFIG_CIFS_XATTR=y
         sub_level = self.config.get_sub_level_int()
         return sub_level is not None and sub_level >= threshold
 
-    def _preprocess_namespace_c_susfs_include(self) -> bool:
-        if not self._namespace_c_blk_include_fix_applies():
+    def _strip_namespace_c_blk_include_from_patch(self) -> bool:
+        import re as _re
+        patch_file = self.work_dir / "common" / self.config.get_susfs_patch_filename()
+        if not patch_file.exists():
             return False
+        ptxt = patch_file.read_text(errors="surrogateescape")
+        ns = ptxt.find("diff --git a/fs/namespace.c ")
+        if ns == -1:
+            return False
+        nxt = ptxt.find("\ndiff --git ", ns + 1)
+        nxt = len(ptxt) if nxt == -1 else nxt + 1
+        section = ptxt[ns:nxt]
+        ctx_line = " #include <trace/hooks/blk.h>\n"
+        if section.count(ctx_line) != 1:
+            return False
+        pos = section.index(ctx_line)
+        hdr = section.rfind("\n@@ -", 0, pos)
+        if hdr == -1:
+            return False
+        hdr += 1
+        hdr_end = section.index("\n", hdr)
+        m = _re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$", section[hdr:hdr_end])
+        if not m:
+            return False
+        o_start, o_len, n_start, n_len, tail = m.groups()
+        o_len = int(o_len or 1) - 1
+        n_len = int(n_len or 1) - 1
+        if o_len < 0 or n_len < 0:
+            return False
+        new_hdr = f"@@ -{o_start},{o_len} +{n_start},{n_len} @@{tail}"
+        new_section = (section[:hdr] + new_hdr + section[hdr_end:pos]
+                       + section[pos + len(ctx_line):])
+        patch_file.write_text(ptxt[:ns] + new_section + ptxt[nxt:], errors="surrogateescape")
+        logger.info(
+            "fs/namespace.c: stripped 'trace/hooks/blk.h' context line from "
+            "common/ copy of SUSFS patch (absent on this kernel sub_level)"
+        )
+        return True
+
+    def _preprocess_namespace_c_susfs_include(self) -> bool:
         namespace_c = self.work_dir / "common/fs/namespace.c"
         if not namespace_c.exists():
             return False
         content = namespace_c.read_text()
         include_line = "#include <trace/hooks/blk.h>\n"
         if include_line not in content:
+            # Older sub_levels (e.g. android14-6.1.118 < 157) lack this include;
+            # newer SUSFS patches (v2.4.0+) carry it in hunk #1 context.
+            self._strip_namespace_c_blk_include_from_patch()
+            return False
+        if not self._namespace_c_blk_include_fix_applies():
             return False
         # Newer susfs patches (054b2432+, re-based onto 5.15.211) already
         # carry this include in their fs/namespace.c context. Removing it
